@@ -16,8 +16,10 @@ Environment variables for debugging (not set in the race; a warning is printed i
 
 * ``SKYX_POLICY``: path of another weights file.
 * ``SKYX_FLIGHT_LOG``: path prefix; each episode is saved as ``<prefix>_ep<k>.npz`` (measured and
-  predicted state, delay estimate, network output, command before and after the safety filter),
-  rewritten every 50 steps so that an aborted real flight keeps its log.
+  predicted state, all other observations as ``obs_*``, delay estimate, thrust state, network
+  output, command before and after the safety filter, computation time per step, plus the weights
+  file, switches and end flags as ``meta_*``). Rewritten every 50 steps, at the end of the episode
+  and at exit, so that an aborted real flight keeps its log.
 * ``SKYX_SAFETY_MODE``: ``none`` (no safety filter) or ``cbf``, instead of the stored setting.
 * ``SKYX_SPEED_LIMIT``: horizontal speed limit in m/s enforced by the safety filter (cautious
   first real flights).
@@ -27,6 +29,7 @@ Environment variables for debugging (not set in the race; a warning is printed i
 
 from __future__ import annotations
 
+import atexit
 import dataclasses
 import os
 import time
@@ -93,6 +96,9 @@ class SkyxRacer(Controller):
         self.log_path = Path(f"{FLIGHT_LOG_PREFIX}_ep{_episode_counter[0]}.npz")
         _episode_counter[0] += 1
         self.log: list[dict[str, np.ndarray]] = []
+        self.end_flags = (False, False)  # (terminated, truncated) of the last step
+        if FLIGHT_LOG_PREFIX:
+            atexit.register(self._save_log)  # deploy.py does not call episode_callback
 
     def _apply_debug_switches(self) -> None:
         """Apply the ``SKYX_*`` environment variables (see the module docstring)."""
@@ -114,6 +120,7 @@ class SkyxRacer(Controller):
         self, obs: dict[str, NDArray[np.floating]], info: dict | None = None
     ) -> NDArray[np.floating]:
         """Attitude command ``[roll, pitch, yaw, collective thrust]``."""
+        t_start = time.perf_counter()
         measured = {k: np.asarray(v)[None] for k, v in obs.items()}
         state, prev_vel = measured, self.prev_vel
         if self.estimator_cfg.prediction:
@@ -153,18 +160,29 @@ class SkyxRacer(Controller):
             self.predictor.sent(command, self.delay)
             self.delay_estimator.sent(command)
         if FLIGHT_LOG_PREFIX:
-            self._record(measured, state, action, acc, thrust, command, correction)
+            self._record(
+                measured, state, action, acc, thrust, command, correction, thrust_state, t_start
+            )
         return command.astype(np.float32)
 
-    def _record(self, measured, state, action, acc, thrust, command, correction) -> None:
+    def _record(
+        self, measured, state, action, acc, thrust, command, correction, thrust_state, t_start
+    ) -> None:
         """Append one control step to the flight log (saved every ``LOG_SAVE_INTERVAL`` steps)."""
         self.log.append(
             {
-                "time": np.array(time.perf_counter()),
+                "time": np.array(t_start),
+                "compute_time": np.array(time.perf_counter() - t_start),
                 **{k: np.asarray(measured[k][0]) for k in _STATE_KEYS},
                 "n_gates_passed": np.asarray(measured["n_gates_passed"][0]),
+                **{
+                    f"obs_{k}": np.asarray(v[0])
+                    for k, v in measured.items()
+                    if k not in _STATE_KEYS and k != "n_gates_passed"
+                },
                 **{f"predicted_{k}": np.asarray(state[k][0]) for k in _STATE_KEYS},
                 "delay_estimate": np.array(self.delay),
+                "thrust_state": np.asarray(thrust_state, dtype=np.float64).reshape(-1),
                 "action": action[0],
                 "command_before_safety": policy.acceleration_to_command(acc, thrust, np)[0],
                 "command": command,
@@ -176,8 +194,20 @@ class SkyxRacer(Controller):
 
     def _save_log(self) -> None:
         """Write the flight log of this episode so far."""
+        if not self.log:
+            return
+        meta = {
+            "meta_policy_file": np.array(str(POLICY_PATH)),
+            "meta_policy_source": np.array(str(self.source)),
+            "meta_switches": np.array(
+                repr({k: v for k, v in os.environ.items() if k.startswith("SKYX_") and v})
+            ),
+            "meta_terminated": np.array(bool(self.end_flags[0])),
+            "meta_truncated": np.array(bool(self.end_flags[1])),
+        }
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(self.log_path, **{k: np.stack([s[k] for s in self.log]) for k in self.log[0]})
+        steps = {k: np.stack([s[k] for s in self.log]) for k in self.log[0]}
+        np.savez(self.log_path, **steps, **meta)
 
     def step_callback(
         self,
@@ -188,7 +218,10 @@ class SkyxRacer(Controller):
         truncated: bool,
         info: dict,
     ) -> bool:
-        """The controller never ends the episode itself."""
+        """Save the flight log when the episode ends; the controller never ends it itself."""
+        self.end_flags = (bool(np.any(terminated)), bool(np.any(truncated)))
+        if FLIGHT_LOG_PREFIX and any(self.end_flags):
+            self._save_log()
         return False
 
     def episode_callback(self):
