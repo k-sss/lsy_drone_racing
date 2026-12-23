@@ -167,6 +167,8 @@ class RealRaceCoreEnv:
         self.data.reset(np.stack([self._ros_connector.est_pos[n] for n in self.drone_names]))
 
         self.drone.connect(timeout=10.0)
+        from lsy_drone_racing.utils.battery_logger import start_battery_log
+        self._battery_log = start_battery_log(self.drone)
         self.drone.reset(arm=True)
 
         return self.obs(), self.info()

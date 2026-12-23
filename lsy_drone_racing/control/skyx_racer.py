@@ -25,6 +25,7 @@ Environment variables for debugging (not set in the race; a warning is printed i
   first real flights).
 * ``SKYX_FIXED_DELAY``: command delay in control periods (20 ms) used instead of the online
   estimate (0 = act on the measured state).
+* ``SKYX_MAX_DESCENT``: descent-speed limit in m/s instead of ``MAX_DESCENT_SPEED`` (0 = off).
 """
 
 from __future__ import annotations
@@ -52,6 +53,10 @@ FLIGHT_LOG_PREFIX = os.environ.get("SKYX_FLIGHT_LOG", "")
 SAFETY_MODE = os.environ.get("SKYX_SAFETY_MODE", "")
 SPEED_LIMIT = os.environ.get("SKYX_SPEED_LIMIT", "")
 FIXED_DELAY = os.environ.get("SKYX_FIXED_DELAY", "")
+MAX_DESCENT = os.environ.get("SKYX_MAX_DESCENT", "")
+MAX_DESCENT_SPEED = 1.2
+"""Descent-speed limit of the safety filter (m/s): faster, nearly vertical descents lose about a
+third of the thrust on the real drone (12/16 flights), which the simulator does not model."""
 CONFIG_CLASSES = {
     "policy": policy.PolicyConfig,
     "safety": safety.SafetyConfig,
@@ -79,6 +84,7 @@ class SkyxRacer(Controller):
         self.weights, cfgs, self.source = policy.load_policy_file(POLICY_PATH, CONFIG_CLASSES)
         self.policy_cfg: policy.PolicyConfig = cfgs["policy"]
         self.safety_cfg: safety.SafetyConfig = cfgs["safety"]
+        self.max_descent_speed = MAX_DESCENT_SPEED
         self.estimator_cfg: estimator.StateEstimatorConfig = cfgs["state_estimator"]
         self._apply_debug_switches()
         dynamics = load_dynamics_params(config.sim.dynamics, config.sim.drone)
@@ -113,6 +119,8 @@ class SkyxRacer(Controller):
             if not self.safety_cfg.enabled:
                 raise ValueError("SKYX_SPEED_LIMIT needs the safety filter (SKYX_SAFETY_MODE=cbf)")
             self.safety_cfg = dataclasses.replace(self.safety_cfg, speed_limit=float(SPEED_LIMIT))
+        if MAX_DESCENT:
+            self.max_descent_speed = float(MAX_DESCENT)
         if FIXED_DELAY and not self.estimator_cfg.prediction:
             raise ValueError("SKYX_FIXED_DELAY: this policy was trained without state prediction")
 
@@ -154,6 +162,7 @@ class SkyxRacer(Controller):
             self.thrust_min,
             self.thrust_max,
             np,
+            max_descent_speed=self.max_descent_speed,
         )
         command = policy.acceleration_to_command(acc_safe, thrust_safe, np)[0]
         if self.estimator_cfg.prediction:

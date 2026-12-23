@@ -39,6 +39,8 @@ GATE_FRAME_BOTTOM = 0.36
 POLE_ACTIVE_DISTANCE = 1.5
 """Vertical cylinders farther away than this (m) are ignored."""
 BAR_ACTIVE_DISTANCE = 1.0
+DESCENT_GAIN = 5.0
+"""Gain of the descent-speed barrier (1/s)."""
 """Top/bottom bars farther away than this (m, also along the gate normal) are ignored."""
 
 
@@ -412,8 +414,33 @@ def _speed_limit(acc_xy, obs, cfg: SafetyConfig, xp):
     return acc_xy - xp.maximum(violation, 0.0)[..., None] * nv
 
 
+def _descent_limit(acc_xy, thrust, obs, max_descent_speed, mass, thrust_min, thrust_max, xp):
+    """First-order barrier h = v_max + v_z >= 0:  a_z >= -DESCENT_GAIN (v_max + v_z).
+
+    A fast, nearly vertical descent runs into the rotors' own downwash and the real drone loses
+    about a third of its thrust (vortex ring state; not in the simulator): it then cannot stop
+    the descent in time. Only the thrust is raised; the horizontal acceleration is kept.
+    """
+    cos_tilt = 1.0 / xp.sqrt(1.0 + (acc_xy**2).sum(-1) / GRAVITY**2)
+    az = thrust * cos_tilt / mass - GRAVITY
+    az_min = -DESCENT_GAIN * (max_descent_speed + obs["vel"][:, 2])
+    az_new = xp.maximum(az, az_min)
+    thrust_new = xp.clip(mass * (az_new + GRAVITY) / cos_tilt, thrust_min, thrust_max)
+    return thrust_new, (thrust_new - thrust) * cos_tilt / mass
+
+
 def apply_safety(
-    acc_xy, thrust, obs, thrust_state, cfg: SafetyConfig, max_tilt, mass, thrust_min, thrust_max, xp
+    acc_xy,
+    thrust,
+    obs,
+    thrust_state,
+    cfg: SafetyConfig,
+    max_tilt,
+    mass,
+    thrust_min,
+    thrust_max,
+    xp,
+    max_descent_speed: float = 0.0,
 ):
     """Correct the desired horizontal acceleration (n, 2) and thrust (n,).
 
@@ -428,6 +455,8 @@ def apply_safety(
         thrust_min: Collective thrust limits (N).
         thrust_max: Collective thrust limits (N).
         xp: numpy or jax.numpy.
+        max_descent_speed: Descent-speed limit (m/s, 0 = off; set by the deployed controller, not
+            stored with the weights: a property of the real drone, not of the training).
 
     Returns:
         (corrected acceleration, corrected thrust, size of the correction in m/s^2 (n,))
@@ -444,6 +473,11 @@ def apply_safety(
     else:
         acc = _vertical_barriers(acc, obs, cfg, xp)
         acc, thrust, dz = _bar_barriers(acc, thrust, obs, cfg, mass, thrust_min, thrust_max, xp)
+    if max_descent_speed > 0:
+        thrust, dz_descent = _descent_limit(
+            acc, thrust, obs, max_descent_speed, mass, thrust_min, thrust_max, xp
+        )
+        dz = dz + dz_descent
     correction = xp.sqrt(((acc - acc_xy) ** 2).sum(-1) + dz**2)
     if cfg.ground_height > 0:
         full = GRAVITY * math.tan(max_tilt)

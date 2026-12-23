@@ -8,7 +8,7 @@ Pipeline of one control step (``skyx_racer.py``)::
     observation -> policy_input -> policy_mean -> action_to_acceleration
                 -> [skyx_safety.apply_safety] -> acceleration_to_command
 
-Network input (77 values, "canonical frame": all horizontal vectors are rotated into the frame
+Network input (77 values + 6 optional, "canonical frame": all horizontal vectors are rotated into the frame
 whose x axis is the horizontal passing direction of the next gate, so the policy is invariant to
 the yaw of the track):
 
@@ -25,7 +25,13 @@ gate after next: 4 corners, normal                                      12+3
 previous action                                                           3
 drone position and velocity in the frame of the gate passed last        3+3
 speed level / 3                                                           1
+optional: nearest other gate: centre offset / 2, normal (unsigned)        3+3
 =====================================================================  ====
+
+``policy_input`` always returns all 83 values; ``policy_mean`` uses as many as the weights were
+trained with (77 for every policy trained before the optional block existed), so old weight
+files work unchanged. "Other gate" = any gate except the next gate, the gate after next and the
+gate passed last (those three are already in the input).
 
 Action (3 values in [-1, 1]): tilt along the canonical x and y axes (``tan(a * max_tilt)``, i.e.
 a desired horizontal acceleration) and collective thrust between the thrust limits.
@@ -42,6 +48,9 @@ GATE_HALF = 0.2
 """Half width of the square gate opening (m)."""
 GRAVITY = 9.81
 N_INPUTS = 77
+"""Network inputs without the optional block."""
+N_OTHER_GATE_INPUTS = 6
+"""Optional block: nearest other gate (centre offset / 2 and normal, canonical frame)."""
 N_ACTIONS = 3
 _CORNERS = ((0.0, 1.0, 1.0), (0.0, -1.0, 1.0), (0.0, -1.0, -1.0), (0.0, 1.0, -1.0))
 """Gate opening corners in the gate frame (x = normal), in units of ``GATE_HALF``."""
@@ -152,9 +161,37 @@ def _to_frame(v, c, s, xp):
     return xp.stack([xr, yr, v[..., 2]], -1)
 
 
+def nearest_other_gate(obs, c, s, xp):
+    """Centre offset / 2 and unsigned normal (canonical frame) of the nearest gate that is not
+    the next gate, the gate after next or the gate passed last, (n, 6).
+
+    If no such gate exists (track with at most 3 gates), a gate 10 m ahead is reported.
+    """
+    seq = obs["gate_sequence"]
+    n, n_seq = seq.shape[0], seq.shape[-1]
+    ar = xp.arange(n)
+    k1 = xp.clip(obs["n_gates_passed"], 0, n_seq - 1)
+    k2 = xp.clip(k1 + 1, 0, n_seq - 1)
+    k0 = xp.clip(obs["n_gates_passed"] - 1, 0, n_seq - 1)
+    excluded = xp.stack([seq[ar, k1], seq[ar, k2], seq[ar, k0]], -1)  # (n, 3)
+    rel = obs["gates_pos"] - obs["pos"][:, None, :]
+    dist = (rel**2).sum(-1)
+    ids = xp.arange(rel.shape[1])
+    is_excluded = (ids[None, :, None] == excluded[:, None, :]).any(-1)
+    dist = xp.where(is_excluded, xp.inf, dist)
+    nearest = xp.argmin(dist, axis=1)
+    found = xp.isfinite(dist[ar, nearest])[:, None]
+    offset = _to_frame(rel[ar, nearest], c, s, xp) / 2.0
+    normal = _to_frame(quat_to_rotmat(obs["gates_quat"][ar, nearest], xp)[:, :, 0], c, s, xp)
+    offset = xp.where(found, offset, xp.asarray((5.0, 0.0, 0.0), dtype=offset.dtype))
+    normal = xp.where(found, normal, xp.asarray((1.0, 0.0, 0.0), dtype=normal.dtype))
+    return xp.concatenate([offset, normal], -1)
+
+
 # ------------------------------------------------------------------------------ network input
 def policy_input(obs, previous_action, previous_vel, speed_level, xp):
-    """Network input (n, 77); ``speed_level`` (n,) in m/s."""
+    """Network input (n, 83) = 77 base values + nearest other gate (6); ``speed_level`` (n,) in
+    m/s. Networks trained without the optional block use only the first 77 (``policy_mean``)."""
     n = obs["pos"].shape[0]
     yaw = frame_yaw(obs, xp)
     c, s = xp.cos(yaw), xp.sin(yaw)
@@ -207,6 +244,7 @@ def policy_input(obs, previous_action, previous_vel, speed_level, xp):
             prev_pos,
             prev_vel,
             level / 3.0,
+            nearest_other_gate(obs, c, s, xp),
         ],
         -1,
     )
@@ -214,7 +252,15 @@ def policy_input(obs, previous_action, previous_vel, speed_level, xp):
 
 # ------------------------------------------------------------------------------ network
 def policy_mean(weights: dict[str, np.ndarray], x: np.ndarray) -> np.ndarray:
-    """Deterministic action (NumPy): normalised input -> tanh MLP -> + hover offset."""
+    """Deterministic action (NumPy): normalised input -> tanh MLP -> + hover offset.
+
+    ``x`` may hold more values than the network was trained with (the optional input block):
+    only the first ``len(weights["mean"])`` are used.
+    """
+    n_in = weights["mean"].shape[-1]
+    if x.shape[-1] < n_in:
+        raise ValueError(f"policy input has {x.shape[-1]} values, the weights expect {n_in}")
+    x = x[..., :n_in]
     x = np.clip((x - weights["mean"]) / np.sqrt(weights["var"] + 1e-8), -10.0, 10.0)
     n_layers = sum(1 for k in weights if k.startswith("W"))
     for i in range(n_layers):
@@ -285,3 +331,25 @@ def load_policy_file(path, config_classes: dict) -> tuple[dict, dict, str]:
         raise KeyError(f"{path}: unknown settings {unknown}")
     weights = {k: v.astype(np.float64) for k, v in arrays.items()}
     return weights, configs, source
+
+# ------------------------------------------------------------------------------ takeoff (deployment)
+TAKEOFF_MAX_TILT = 0.5236
+"""Tilt limit (rad, 30 deg) of the deployed command until the drone is ``TAKEOFF_HEIGHT`` above the
+ground before the first gate: the real motors deliver 65-84 % of the nominal thrust, and the
+policy's takeoff tilt (up to 60 deg) then lacks lift and drags the drone over the floor (official
+simulation with the thrust capped at 70 %: real track 45 % -> 90 % success with the limit; no change
+at full thrust)."""
+TAKEOFF_HEIGHT = 0.25
+
+
+def takeoff_tilt_limit(command, obs):
+    """Attitude command ``[roll, pitch, yaw, thrust]`` with the takeoff tilt limit (NumPy, one drone)."""
+    if obs["pos"][2] >= TAKEOFF_HEIGHT or int(obs["n_gates_passed"]) > 0:
+        return command
+    tilt = np.arccos(np.clip(np.cos(command[0]) * np.cos(command[1]), -1.0, 1.0))
+    if tilt <= TAKEOFF_MAX_TILT:
+        return command
+    scale = TAKEOFF_MAX_TILT / tilt
+    out = np.array(command, dtype=np.float64)
+    out[:2] = out[:2] * scale
+    return out
