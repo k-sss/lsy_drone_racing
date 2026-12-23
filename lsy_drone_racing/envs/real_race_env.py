@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -22,6 +23,7 @@ from drone_estimators.ros import ROSConnector
 from gymnasium import Env
 from scipy.spatial.transform import Rotation as R
 
+from lsy_drone_racing.control.brake_controller import BrakeController
 from lsy_drone_racing.envs.utils import gate_passed, load_gate_order, load_track
 from lsy_drone_racing.utils.checks import check_drone_start_pos, check_race_track
 from lsy_drone_racing.utils.crazyflie import Crazyflie
@@ -81,6 +83,7 @@ class RealRaceCoreEnv:
         dynamics: Dynamics,
         sensor_range: float = 0.5,
         control_mode: Literal["state", "attitude"] = "state",
+        connection: Literal["radio", "udp"] = "radio",
     ):
         """Create a deployable version of the drone racing environment.
 
@@ -94,6 +97,7 @@ class RealRaceCoreEnv:
             sensor_range: Sensor range. Determines at which distance the exact position of the
                 gates and obstacles is reveiled.
             control_mode: Control mode of the drone.
+            connection: Send commands to the drone via radio or via UDP.
         """
         assert rclpy.ok(), "ROS2 is not running. Please start ROS2 before creating a deploy env."
         # Static env data
@@ -120,12 +124,17 @@ class RealRaceCoreEnv:
         control_params = load_control_params("mellinger", drone_config["drone"])["core"]
         self.drone_parameters.update(pwm_min=control_params["pwm_min"])
         self.drone_parameters.update(pwm_max=control_params["pwm_max"])
-        self.drone = Crazyflie.from_radio(
-            radio_id=self.rank,
-            radio_channel=drone_config["channel"],
-            drone_id=drone_config["id"],
-            drone_name=self.drone_name,
-        )
+        self.brake_controller = BrakeController(self.drone_parameters)
+        assert connection in ["radio", "udp"], f"Invalid connection {connection}"
+        if connection == "udp":
+            self.drone = Crazyflie(f"udp://127.0.0.1:{19850 + rank}", self.drone_name)
+        else:
+            self.drone = Crazyflie.from_radio(
+                radio_id=self.rank,
+                radio_channel=drone_config["channel"],
+                drone_id=drone_config["id"],
+                drone_name=self.drone_name,
+            )
         self._ros_connector = ROSConnector(estimator_names=self.drone_names, timeout=10.0)
         # Dynamic data
         self.data = EnvData.create(
@@ -340,10 +349,46 @@ class RealRaceCoreEnv:
                 gate_passed(drone_pos, drone_pos, gate_pos, gate_quat, reverse, (0.45, 0.45))
             )
 
+    def _brake_obs(self) -> dict[str, NDArray]:
+        """Latest state estimate of this drone, as the RL brake policy expects it."""
+        c, n = self._ros_connector, self.drone_name
+        return {
+            "pos": c.est_pos[n],
+            "quat": c.est_quat[n],
+            "vel": c.est_vel[n],
+            "ang_vel": c.est_ang_vel[n],
+        }
+
+    def _brake(self, max_duration: float = 3.0, freq: float = 50.0) -> bool:
+        """Bring the drone to hover with the RL brake policy, at most for `max_duration` seconds.
+
+        Returns:
+            True if the drone was stopped, False if the policy gave up.
+        """
+        self.brake_controller.reset(self._brake_obs())
+        t_next = time.perf_counter()
+        for _ in range(int(max_duration * freq)):
+            if not rclpy.ok() or not self.drone.is_connected:
+                return False
+            obs = self._brake_obs()
+            if self.brake_controller.stopped(obs):
+                return True
+            if obs["pos"][2] < self.brake_controller.MIN_HEIGHT - 0.05:
+                logger.warning("Emergency stop: Braking violated the height limit")
+                return False
+            rpy, thrust = self.brake_controller.compute_control(obs)
+            self.drone.send_action_attitude(rpy, thrust, self.drone_parameters)
+            t_next = max(t_next + 1.0 / freq, time.perf_counter())
+            time.sleep(max(0.0, t_next - time.perf_counter()))
+        logger.warning("Emergency stop: Could not brake in time")
+        return False
+
     def close(self):
         """Close the environment.
 
-        If the drone has finished the track, it will try to return to the start position.
+        If the drone has taken off, the RL brake policy first stops it, then the drone tries to
+        return to the start position. If the RL brake does not stop the drone, it is
+        emergency-stopped instead.
         Irrespective of succeeding or not, the drone will be stopped immediately afterwards or in
         case of errors, and close the connections to the ROSConnector. If the environment is
         closed while a KeyboardInterrupt is propagating (e.g. Ctrl-C during deployment), the drone
@@ -351,14 +396,17 @@ class RealRaceCoreEnv:
         """
         try:
             if self.data.taken_off and not isinstance(sys.exception(), KeyboardInterrupt):
-                obs = self.obs()
-                self.drone.return_to_start(
-                    self.drones.pos[self.rank],
-                    {k: v[self.rank] for k, v in obs.items()},
-                    check_ok=rclpy.ok,
-                    # 0.15m above the frame of the highest gate
-                    return_height=self.gates.pos[:, 2].max() + 0.36 + 0.15,
-                )
+                if self._brake():
+                    obs = self.obs()
+                    self.drone.return_to_start(
+                        self.drones.pos[self.rank],
+                        {k: v[self.rank] for k, v in obs.items()},
+                        check_ok=rclpy.ok,
+                        # 0.15m above the frame of the highest gate
+                        return_height=self.gates.pos[:, 2].max() + 0.36 + 0.15,
+                        # Already stopped by the RL brake: do not fly on along the residual velocity
+                        breaking_distance=0.0,
+                    )
         finally:
             try:
                 self.drone.close(emergency_stop=True)
@@ -401,6 +449,7 @@ class RealDroneRaceEnv(RealRaceCoreEnv, Env):
         dynamics: Dynamics,
         sensor_range: float = 0.5,
         control_mode: Literal["state", "attitude"] = "state",
+        connection: Literal["radio", "udp"] = "radio",
     ):
         """Initialize the multi-drone environment.
 
@@ -427,6 +476,7 @@ class RealDroneRaceEnv(RealRaceCoreEnv, Env):
             sensor_range: Sensor range. Determines at which distance the exact position of the
                 gates and obstacles is reveiled.
             control_mode: Control mode of the drone.
+            connection: Send commands to the drone via radio or via UDP.
         """
         super().__init__(
             drones=drones,
@@ -437,6 +487,7 @@ class RealDroneRaceEnv(RealRaceCoreEnv, Env):
             dynamics=dynamics,
             sensor_range=sensor_range,
             control_mode=control_mode,
+            connection=connection,
         )
 
     def reset(self, *, seed: int | None = None, options: dict | None = None) -> tuple[dict, dict]:
@@ -509,6 +560,7 @@ class RealMultiDroneRaceEnv(RealRaceCoreEnv, Env):
         dynamics: Dynamics,
         sensor_range: float = 0.5,
         control_mode: Literal["state", "attitude"] = "state",
+        connection: Literal["radio", "udp"] = "radio",
     ):
         """Initialize the multi-drone environment.
 
@@ -522,6 +574,7 @@ class RealMultiDroneRaceEnv(RealRaceCoreEnv, Env):
             sensor_range: Sensor range. Determines at which distance the exact position of the
                 gates and obstacles is reveiled.
             control_mode: Control mode of the drone.
+            connection: Send commands to the drone via radio or via UDP.
         """
         super().__init__(
             drones=drones,
@@ -532,6 +585,7 @@ class RealMultiDroneRaceEnv(RealRaceCoreEnv, Env):
             dynamics=dynamics,
             sensor_range=sensor_range,
             control_mode=control_mode,
+            connection=connection,
         )
 
     def reset(self, *, seed: int | None = None, options: dict | None = None) -> tuple[dict, dict]:
