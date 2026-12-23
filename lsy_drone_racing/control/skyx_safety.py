@@ -66,6 +66,10 @@ class SafetyConfig:
         bar_half_length: The bars count while the drone is within this lateral distance.
         bar_vertical_preference: Weight of the horizontal directions in the bar correction (the
             vertical one has weight 1): small values climb or descend instead of braking.
+        free_next_gates: The next this many gates of the gate sequence (the ones the policy
+            observes: 1 = the target gate, 2 = also the gate after it) get no frame barriers
+            (side posts and top/bottom bars); their stands and all other gates keep them.
+            0 = every gate has frame barriers.
         lookahead_time: Horizon of the predictive barriers (s).
         barrier_gain: Gain ``gamma`` of the predictive barriers (1/s).
         command_delay: The state is moved ahead by this command delay (s, constant velocity).
@@ -93,6 +97,7 @@ class SafetyConfig:
     bar_radius: float = 0.11
     bar_half_length: float = 0.45
     bar_vertical_preference: float = 0.1
+    free_next_gates: int = 0
     lookahead_time: float = 0.2
     barrier_gain: float = 8.0
     command_delay: float = 0.04
@@ -212,6 +217,24 @@ def _speed_limit(accel: Any, vel: Any, v_max: float, xp: Any) -> Any:
     return accel - xp.maximum(excess, 0.0)[:, None] * direction
 
 
+def _framed_gates(obs: dict[str, Any], cfg: SafetyConfig, n_gates: int, xp: Any) -> Any:
+    """``(B, G)``: gates whose frames get barriers (all but the next ``free_next_gates``)."""
+    batch = obs["pos"].shape[0]
+    if cfg.free_next_gates <= 0:
+        return xp.ones((batch, n_gates), dtype=bool)
+    seq = xp.asarray(obs["gate_sequence"])
+    seq = xp.broadcast_to(seq[None], (batch, seq.shape[0])) if seq.ndim == 1 else seq.reshape((batch, -1))
+    passed = xp.asarray(obs["n_gates_passed"]).reshape((batch,)).astype(int)
+    ids = xp.arange(n_gates)
+    framed = xp.ones((batch, n_gates), dtype=bool)
+    for k in range(cfg.free_next_gates):
+        index = passed + k
+        inside = index < seq.shape[1]
+        gate = xp.take_along_axis(seq, xp.clip(index, 0, seq.shape[1] - 1)[:, None], axis=1)
+        framed = framed & ~((ids[None, :] == gate) & inside[:, None])
+    return framed
+
+
 def _cylinders(pos: Any, obs: dict[str, Any], cfg: SafetyConfig, xp: Any) -> tuple[Any, Any, Any]:
     """Vertical cylinders: centres ``(B, K, 2)``, radii ``(B, K)``, active flags ``(B, K)``."""
     batch, n_poles = obs["obstacles_pos"].shape[:2]
@@ -224,6 +247,7 @@ def _cylinders(pos: Any, obs: dict[str, Any], cfg: SafetyConfig, xp: Any) -> tup
     gate_rot = quat_to_rotmat(obs["gates_quat"].reshape((batch * n_gates, 4)), xp)
     lateral = gate_rot.reshape((batch, n_gates, 3, 3))[:, :, :2, 1]  # horizontal gate y axis
     near = xp.abs(pos[:, None, 2] - gates_pos[..., 2]) < cfg.post_active_dz
+    near = near & _framed_gates(obs, cfg, n_gates, xp)
     # the env collides with the drone's box (half 0.07 m, turning with the drone), not a sphere:
     # its half-width along the bar direction replaces the sphere radius
     drone_rot = quat_to_rotmat(obs["quat"], xp)
@@ -313,6 +337,7 @@ def _bar_filter(
     bar_axis, up = gate_rot[..., 1], gate_rot[..., 2]
     local = xp.einsum("bgji,bgj->bgi", gate_rot, pos[:, None, :] - gates_pos)
     near = (xp.abs(local[..., 1]) < cfg.bar_half_length) & (xp.abs(local[..., 0]) < 1.0)
+    near = near & _framed_gates(obs, cfg, n_gates, xp)
     weight = xp.asarray(
         [cfg.bar_vertical_preference, cfg.bar_vertical_preference, 1.0], dtype=pos.dtype
     )
