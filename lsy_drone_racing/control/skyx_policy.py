@@ -850,7 +850,9 @@ def act(
         action, obs, cfg, safety_cfg, thrust_min, thrust_max, mass, xp
     )
     info = {"features": features, "action": action, **info}
-    return command, update_memory(memory, action, obs, cfg, xp), info
+    # the memory stores the clipped output, as in training (training_teacher/skyx_train_env.py
+    # clips the network output before decoding it and before updating the memory)
+    return command, update_memory(memory, xp.clip(action, -1.0, 1.0), obs, cfg, xp), info
 
 
 # --------------------------------------------------------------------------------------------------
